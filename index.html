@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>チャリゲー</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #0d0d0d;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  overflow: hidden;
+}
+canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ─── Canvas setup ─────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const W = 800, H = 400;
+canvas.width = W; canvas.height = H;
+
+function resize() {
+  const r = W / H;
+  let sw = window.innerWidth, sh = window.innerHeight;
+  if (sw / sh > r) sw = sh * r; else sh = sw / r;
+  canvas.style.width = sw + 'px'; canvas.style.height = sh + 'px';
+}
+resize();
+window.addEventListener('resize', resize);
+
+// roundRect polyfill (for older browsers)
+if (!CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x,y,w,h,r){
+    this.beginPath();
+    this.moveTo(x+r,y); this.lineTo(x+w-r,y); this.quadraticCurveTo(x+w,y,x+w,y+r);
+    this.lineTo(x+w,y+h-r); this.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+    this.lineTo(x+r,y+h); this.quadraticCurveTo(x,y+h,x,y+h-r);
+    this.lineTo(x,y+r); this.quadraticCurveTo(x,y,x+r,y);
+    this.closePath(); return this;
+  };
+}
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+const CHAR_X   = 140;
+const CHAR_W   = 46;
+const CHAR_H   = 52;
+const GRAVITY  = 0.58;
+const JUMP_VEL = -13.5, JUMP2_VEL = -12.0;
+const BASE_SPD = 3.5;
+const GROUND_Y = 300;
+const ITEM_DUR = 300; // 5 sec @ 60 fps
+
+// ─── Game state — ALL initialized here so draw() never crashes ───────────────
+let state        = 'start';
+let score        = 0;
+let highScore    = parseInt(localStorage.getItem('bikeHS') || '0');
+let speed        = BASE_SPD;   // ← was undefined → caused toFixed crash
+let tick         = 0;
+let cy           = GROUND_Y - CHAR_H;
+let cvy          = 0;
+let jumps        = 0;
+let onGround     = true;
+let flatActive   = false, flatTimer   = 0;
+let invincActive = false, invincTimer = 0;
+let terrain      = [];
+let obstacles    = [];
+let items        = [];
+let nextX        = 0;
+let lastHole     = false;
+let blinkOn      = true, blinkTick = 0;
+let clouds       = [];
+
+// ─── Audio ───────────────────────────────────────────────────────────────────
+let bgm = null, audioCtx = null;
+
+function initAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  bgm = new Audio('bgm/Crank_and_Chain.mp3');
+  bgm.loop = true; bgm.volume = 0.45;
+}
+function playBGM() { if (bgm) { bgm.currentTime = 0; bgm.play().catch(() => {}); } }
+function stopBGM() { if (bgm) bgm.pause(); }
+function beep(freq, dur, type = 'sine', vol = 0.3) {
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(vol, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime + dur);
+}
+function sfxJump()    { beep(440, 0.08); beep(600, 0.1); }
+function sfxCollect() { beep(700, 0.08, 'sine', 0.25); beep(1000, 0.15, 'sine', 0.25); }
+function sfxDead()    { beep(300, 0.5, 'sawtooth', 0.4); }
+
+// ─── Terrain generation ──────────────────────────────────────────────────────
+function addCloud(x) {
+  clouds.push({ x, y: 20 + Math.random() * 100, w: 70 + Math.random() * 70, spd: 0.3 + Math.random() * 0.4 });
+}
+
+function genChunk() {
+  const w    = 90 + Math.random() * 130;
+  const safe = nextX < W * 1.3;
+  let groundY = GROUND_Y, isHole = false;
+  if (!safe && !lastHole) {
+    const r = Math.random();
+    if      (r < 0.13) isHole = true;
+    else if (r < 0.35) groundY = GROUND_Y + (Math.random() - 0.5) * 48;
+  }
+  groundY  = Math.max(240, Math.min(340, groundY));
+  lastHole = isHole;
+  terrain.push({ x: nextX, w, groundY, isHole });
+
+  if (!isHole && !safe && Math.random() < 0.28) {
+    const type = Math.random() < 0.55 ? 'rock' : 'cactus';
+    const ox = nextX + 18 + Math.random() * 30;
+    const ow = type === 'rock' ? 30 + Math.random() * 20 : 22;
+    const oh = type === 'rock' ? 26 + Math.random() * 18 : 40 + Math.random() * 30;
+    obstacles.push({ x: ox, y: groundY - oh, w: ow, h: oh, type });
+    if (Math.random() < 0.45) spawnItem(ox + ow / 2, groundY - oh - 55);
+  }
+  if (!isHole && !safe && Math.random() < 0.07) spawnItem(nextX + w / 2, groundY - 115);
+  nextX += w;
+}
+
+function spawnItem(x, y) {
+  items.push({ x, y, type: Math.random() < 0.5 ? 'flat' : 'invincible', angle: 0, bob: Math.random() * Math.PI * 2 });
+}
+
+function getChunk(x) {
+  for (const t of terrain) if (x >= t.x && x < t.x + t.w) return t;
+  return null;
+}
+
+// ─── Game init / reset ───────────────────────────────────────────────────────
+function initGame() {
+  state = 'playing';
+  score = 0; speed = BASE_SPD; tick = 0;
+  cy = GROUND_Y - CHAR_H; cvy = 0; jumps = 0; onGround = true;
+  flatActive = false; flatTimer = 0;
+  invincActive = false; invincTimer = 0;
+  terrain = []; obstacles = []; items = [];
+  nextX = 0; lastHole = false;
+  blinkOn = true; blinkTick = 0;
+  clouds = []; for (let i = 0; i < 6; i++) addCloud(Math.random() * W);
+  while (nextX < W + 600) genChunk();
+  playBGM();
+}
+
+// ─── Input ───────────────────────────────────────────────────────────────────
+function tryJump() {
+  initAudio();
+  if (state !== 'playing') { initGame(); return; }
+  if (jumps < 2) {
+    cvy = jumps === 0 ? JUMP_VEL : JUMP2_VEL;
+    jumps++; onGround = false;
+    sfxJump();
+  }
+}
+document.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); tryJump(); } });
+canvas.addEventListener('touchstart', e => { e.preventDefault(); tryJump(); }, { passive: false });
+canvas.addEventListener('mousedown', () => tryJump());
+
+// ─── Update ──────────────────────────────────────────────────────────────────
+function update() {
+  if (state !== 'playing') return;
+  tick++; score++;
+  speed = BASE_SPD + tick * 0.0008;
+
+  for (const t  of terrain)   t.x  -= speed;
+  for (const o  of obstacles) o.x  -= speed;
+  for (const it of items)     it.x -= speed;
+
+  terrain   = terrain.filter(t  => t.x + t.w > -20);
+  obstacles = obstacles.filter(o  => o.x + o.w > -20);
+  items     = items.filter(it => it.x > -60);
+
+  const last = terrain[terrain.length - 1];
+  if (last) nextX = last.x + last.w;
+  while (nextX < W + 600) genChunk();
+
+  if (flatActive   && --flatTimer   <= 0) flatActive   = false;
+  if (invincActive && --invincTimer <= 0) invincActive = false;
+
+  // Physics
+  cvy += GRAVITY; cy += cvy;
+
+  // Ground check at both wheel positions
+  const lc = flatActive ? { groundY: GROUND_Y, isHole: false } : getChunk(CHAR_X + 4);
+  const rc = flatActive ? { groundY: GROUND_Y, isHole: false } : getChunk(CHAR_X + CHAR_W - 6);
+  const lHole = !lc || lc.isHole;
+  const rHole = !rc || rc.isHole;
+
+  if (lHole && rHole) {
+    onGround = false;
+    if (cy > H + 60) die();
+  } else {
+    const gY  = lHole ? rc.groundY : lc.groundY;
+    const top = gY - CHAR_H;
+    if (cy >= top && cvy >= 0) { cy = top; cvy = 0; onGround = true; jumps = 0; }
+    else onGround = false;
+  }
+
+  // Item pickup
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    it.angle += 0.045;
+    if (it.x > CHAR_X - 5 && it.x < CHAR_X + CHAR_W &&
+        it.y > cy - 10    && it.y < cy + CHAR_H + 10) {
+      if (it.type === 'flat') { flatActive = true; flatTimer = ITEM_DUR; }
+      else                    { invincActive = true; invincTimer = ITEM_DUR; }
+      sfxCollect(); items.splice(i, 1);
+    }
+  }
+
+  // Obstacle collision
+  if (!invincActive) {
+    for (const o of obstacles) {
+      if (CHAR_X + 8          < o.x + o.w - 4 &&
+          CHAR_X + CHAR_W - 8 > o.x + 4       &&
+          cy + 8              < o.y + o.h      &&
+          cy + CHAR_H - 5     > o.y + 4) { die(); return; }
+    }
+  }
+
+  // Clouds (parallax)
+  for (const c of clouds) { c.x -= c.spd; if (c.x + c.w < 0) addCloud(W + 20); }
+
+  // Invincible blink
+  blinkTick++;
+  blinkOn = invincActive ? Math.floor(blinkTick / 5) % 2 === 0 : true;
+}
+
+function die() {
+  state = 'gameover';
+  if (score > highScore) { highScore = score; localStorage.setItem('bikeHS', highScore); }
+  sfxDead(); stopBGM();
+}
+
+// ─── Draw helpers ─────────────────────────────────────────────────────────────
+function drawStar(x, y, r, col, angle) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(angle);
+  ctx.fillStyle = col; ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = i * Math.PI / 5 - Math.PI / 2;
+    const d = i % 2 === 0 ? r : r * 0.42;
+    i === 0 ? ctx.moveTo(Math.cos(a)*d, Math.sin(a)*d)
+            : ctx.lineTo(Math.cos(a)*d, Math.sin(a)*d);
+  }
+  ctx.closePath(); ctx.fill(); ctx.restore();
+}
+
+// ─── Draw: background ─────────────────────────────────────────────────────────
+function drawBG() {
+  const sg = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+  sg.addColorStop(0, '#42A5F5'); sg.addColorStop(1, '#B3E5FC');
+  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, GROUND_Y);
+  // Sun
+  ctx.fillStyle = '#FFF9C4'; ctx.beginPath(); ctx.arc(W-80, 55, 36, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#FFF176'; ctx.beginPath(); ctx.arc(W-80, 55, 28, 0, Math.PI*2); ctx.fill();
+  // Abyss below ground
+  const vg = ctx.createLinearGradient(0, GROUND_Y, 0, H);
+  vg.addColorStop(0, '#1A237E'); vg.addColorStop(1, '#00000A');
+  ctx.fillStyle = vg; ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+}
+
+function drawClouds() {
+  ctx.fillStyle = 'rgba(255,255,255,0.88)';
+  for (const c of clouds) {
+    ctx.beginPath();
+    ctx.arc(c.x + c.w*.25, c.y+14, 18, 0, Math.PI*2);
+    ctx.arc(c.x + c.w*.5,  c.y+6,  25, 0, Math.PI*2);
+    ctx.arc(c.x + c.w*.75, c.y+14, 18, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+
+function drawTerrain() {
+  for (const t of terrain) {
+    if (t.isHole && !flatActive) continue;
+    const gY = flatActive ? GROUND_Y : t.groundY;
+    // Soil
+    const dg = ctx.createLinearGradient(0, gY, 0, H);
+    dg.addColorStop(0, '#6D4C41'); dg.addColorStop(0.4, '#4E342E'); dg.addColorStop(1, '#3E2723');
+    ctx.fillStyle = dg; ctx.fillRect(t.x, gY + 7, t.w, H - gY);
+    // Grass strip
+    ctx.fillStyle = '#66BB6A'; ctx.fillRect(t.x, gY, t.w, 9);
+    ctx.fillStyle = '#81C784'; ctx.fillRect(t.x, gY, t.w, 3);
+    // Grass tufts
+    ctx.fillStyle = '#4CAF50';
+    for (let gx = t.x + 6; gx < t.x + t.w - 4; gx += 13) {
+      ctx.beginPath();
+      ctx.moveTo(gx, gY); ctx.lineTo(gx-3, gY-6); ctx.lineTo(gx+1, gY-3);
+      ctx.lineTo(gx+4, gY-6); ctx.lineTo(gx+7, gY); ctx.fill();
+    }
+  }
+}
+
+// ─── Draw: obstacles ──────────────────────────────────────────────────────────
+function drawObstacles() {
+  for (const o of obstacles) {
+    if (o.type === 'rock') {
+      ctx.fillStyle = 'rgba(0,0,0,0.18)';
+      ctx.beginPath(); ctx.ellipse(o.x+o.w/2, o.y+o.h+2, o.w/2, 5, 0, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#78909C';
+      ctx.beginPath();
+      ctx.moveTo(o.x+o.w*.1, o.y+o.h);
+      ctx.quadraticCurveTo(o.x-4, o.y+o.h*.5, o.x+o.w*.15, o.y+o.h*.12);
+      ctx.quadraticCurveTo(o.x+o.w*.5, o.y-4, o.x+o.w*.85, o.y+o.h*.12);
+      ctx.quadraticCurveTo(o.x+o.w+4, o.y+o.h*.5, o.x+o.w*.9, o.y+o.h);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#90A4AE';
+      ctx.beginPath(); ctx.ellipse(o.x+o.w*.35, o.y+o.h*.3, o.w*.18, o.h*.13, -0.3, 0, Math.PI*2); ctx.fill();
+    } else {
+      const cx2 = o.x + o.w / 2;
+      ctx.fillStyle = 'rgba(0,0,0,0.15)';
+      ctx.beginPath(); ctx.ellipse(cx2, o.y+o.h+2, o.w*.7, 4, 0, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#388E3C';
+      ctx.beginPath(); ctx.roundRect(cx2-6, o.y, 12, o.h, 4); ctx.fill();
+      const ay = o.y + o.h * .38;
+      ctx.beginPath(); ctx.roundRect(o.x, ay-7, cx2-o.x-6, 9, 3); ctx.fill();
+      ctx.beginPath(); ctx.roundRect(o.x, ay-26, 9, 26, 3); ctx.fill();
+      ctx.beginPath(); ctx.roundRect(cx2+6, ay-7, o.x+o.w-cx2-6, 9, 3); ctx.fill();
+      ctx.beginPath(); ctx.roundRect(o.x+o.w-9, ay-26, 9, 26, 3); ctx.fill();
+      ctx.fillStyle = '#43A047';
+      ctx.beginPath(); ctx.roundRect(cx2-3, o.y+4, 5, o.h*.55, 2); ctx.fill();
+    }
+  }
+}
+
+// ─── Draw: items ──────────────────────────────────────────────────────────────
+function drawItems() {
+  for (const it of items) {
+    const yb = it.y + Math.sin(it.angle * 2 + it.bob) * 5;
+    const isFlat = it.type === 'flat';
+    const col  = isFlat ? '#00E5FF' : '#FFD740';
+    const col2 = isFlat ? '#B2EBF2' : '#FFF9C4';
+    const label = isFlat ? 'FLAT' : '無敵';
+    ctx.shadowColor = col; ctx.shadowBlur = 14;
+    drawStar(it.x, yb, 15, col,  it.angle);
+    drawStar(it.x, yb, 12, col2, it.angle + .3);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = col2; ctx.font = 'bold 9px Arial'; ctx.textAlign = 'center';
+    ctx.fillText(label, it.x, yb + 27);
+  }
+}
+
+// ─── Draw: bike & rider ───────────────────────────────────────────────────────
+function drawBike(alpha) {
+  ctx.save(); ctx.globalAlpha = alpha;
+
+  const bx  = CHAR_X - 12;  // bike left edge
+  const by  = cy + CHAR_H;  // wheel Y (ground contact)
+  const rot = tick * 0.16;  // wheel rotation
+
+  function wheel(wx, wy) {
+    ctx.strokeStyle = '#212121'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(wx, wy, 16, 0, Math.PI*2); ctx.stroke();
+    ctx.strokeStyle = '#555'; ctx.lineWidth = 1.5;
+    for (let i = 0; i < 6; i++) {
+      const a = rot + i * Math.PI / 3;
+      ctx.beginPath(); ctx.moveTo(wx, wy);
+      ctx.lineTo(wx + Math.cos(a)*14, wy + Math.sin(a)*14); ctx.stroke();
+    }
+    ctx.fillStyle = '#333'; ctx.beginPath(); ctx.arc(wx, wy, 3, 0, Math.PI*2); ctx.fill();
+  }
+
+  const rWx = bx + 8,  rWy = by - 13;  // rear wheel
+  const fWx = bx + 46, fWy = by - 13;  // front wheel
+  wheel(rWx, rWy); wheel(fWx, fWy);
+
+  // Frame tubes
+  ctx.strokeStyle = '#E53935'; ctx.lineWidth = 3;
+  [
+    [rWx, rWy, fWx, fWy],          // bottom tube
+    [rWx+4, rWy, bx+22, by-36],    // seat tube
+    [bx+22, by-36, bx+38, by-32],  // top tube
+    [bx+38, by-32, fWx, fWy],      // down tube
+    [rWx, rWy, bx+24, by-22],      // chain stay
+  ].forEach(([x1,y1,x2,y2]) => {
+    ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  });
+  // Seat post
+  ctx.beginPath(); ctx.moveTo(bx+22, by-36); ctx.lineTo(bx+19, by-44); ctx.stroke();
+  // Handlebar post
+  ctx.beginPath(); ctx.moveTo(bx+38, by-32); ctx.lineTo(bx+40, by-46); ctx.stroke();
+
+  // Seat
+  ctx.fillStyle = '#4A148C';
+  ctx.beginPath(); ctx.roundRect(bx+10, by-48, 22, 6, 3); ctx.fill();
+  // Handlebar
+  ctx.strokeStyle = '#333'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(bx+35, by-46); ctx.lineTo(bx+46, by-42); ctx.stroke();
+  // Pedal crank
+  ctx.strokeStyle = '#777'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(bx+24, by-22); ctx.lineTo(bx+15, by-12); ctx.stroke();
+  ctx.fillStyle = '#333';
+  ctx.beginPath(); ctx.roundRect(bx+11, by-14, 10, 4, 2); ctx.fill();
+
+  // ── Rider ──
+  const la = tick * 0.13;
+  ctx.strokeStyle = '#1565C0'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  // Legs (pedaling)
+  [la, la + Math.PI].forEach(a => {
+    const kx = bx+20 + Math.cos(a)*13, ky = by-38 + Math.sin(a)*13;
+    const fx = kx + Math.cos(a+0.9)*9, fy = ky + Math.sin(a+0.9)*14;
+    ctx.beginPath(); ctx.moveTo(bx+20, by-38); ctx.lineTo(kx, ky); ctx.lineTo(fx, fy); ctx.stroke();
+  });
+  // Torso
+  ctx.strokeStyle = '#1E88E5'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(bx+20, by-38); ctx.lineTo(bx+33, by-56); ctx.stroke();
+  // Arms
+  ctx.strokeStyle = '#1976D2'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(bx+33, by-53); ctx.lineTo(bx+41, by-44); ctx.stroke();
+
+  // Helmet
+  const hx = bx+35, hy = by-66;
+  ctx.fillStyle = '#FDD835'; ctx.beginPath(); ctx.arc(hx, hy, 11, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#F9A825'; ctx.beginPath(); ctx.arc(hx, hy, 11, Math.PI, 0); ctx.fill(); // top darker
+  ctx.fillStyle = '#FDD835'; ctx.fillRect(hx-12, hy, 24, 5); // brim
+  ctx.fillStyle = '#E53935'; ctx.fillRect(hx-10, hy-1, 20, 4); // stripe
+  // Face
+  ctx.fillStyle = '#FFCCBC'; ctx.beginPath(); ctx.arc(hx, hy+4, 7, 0, Math.PI); ctx.fill();
+  // Eye + glasses
+  ctx.fillStyle = '#333'; ctx.beginPath(); ctx.arc(hx+4, hy+1, 2, 0, Math.PI*2); ctx.fill();
+  ctx.strokeStyle = '#333'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(hx+4, hy+1, 4, 0, Math.PI*2); ctx.stroke();
+
+  ctx.restore();
+}
+
+// ─── Draw: UI ─────────────────────────────────────────────────────────────────
+function drawUI() {
+  // Score panel
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.beginPath(); ctx.roundRect(8, 8, 200, 58, 8); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 18px Arial'; ctx.textAlign = 'left';
+  ctx.fillText('スコア: ' + score, 18, 32);
+  ctx.fillStyle = '#FFD740'; ctx.font = 'bold 15px Arial';
+  ctx.fillText('ハイスコア: ' + highScore, 18, 56);
+
+  // Power-up bars
+  let barY = 74;
+  function bar(pct, col, label) {
+    ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.beginPath(); ctx.roundRect(8, barY, 165, 14, 4); ctx.fill();
+    ctx.fillStyle = col; ctx.beginPath(); ctx.roundRect(8, barY, 165 * pct, 14, 4); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 9px Arial'; ctx.textAlign = 'left';
+    ctx.fillText(label, 14, barY + 10);
+    barY += 18;
+  }
+  if (flatActive)   bar(flatTimer   / ITEM_DUR, '#00E5FF', '⬜ FLAT');
+  if (invincActive) bar(invincTimer / ITEM_DUR, '#FFD740', '★ 無敵');
+
+  // Speed indicator
+  ctx.fillStyle = 'rgba(255,255,255,0.65)'; ctx.font = '12px Arial'; ctx.textAlign = 'right';
+  ctx.fillText('SPD ' + speed.toFixed(1), W - 10, 22);
+}
+
+// ─── Draw: overlay screens ────────────────────────────────────────────────────
+function drawStart() {
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.shadowColor = '#000'; ctx.shadowBlur = 8;
+  ctx.fillStyle = '#FFD740'; ctx.font = 'bold 54px Arial';
+  ctx.fillText('🚲  チャリゲー', W/2, H/2 - 60);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#fff'; ctx.font = '22px Arial';
+  ctx.fillText('スペース / タップ でスタート', W/2, H/2 + 2);
+  ctx.fillStyle = '#bbb'; ctx.font = '15px Arial';
+  ctx.fillText('空中でもう一度押すと 2段ジャンプ！', W/2, H/2 + 36);
+  ctx.fillText('★ アイテムをゲットしよう！', W/2, H/2 + 58);
+  if (highScore > 0) {
+    ctx.fillStyle = '#FFD740'; ctx.font = 'bold 16px Arial';
+    ctx.fillText('ハイスコア: ' + highScore, W/2, H/2 + 96);
+  }
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(0,0,0,0.65)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.shadowColor = '#000'; ctx.shadowBlur = 10;
+  ctx.fillStyle = '#FF5252'; ctx.font = 'bold 50px Arial';
+  ctx.fillText('GAME OVER', W/2, H/2 - 62);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 28px Arial';
+  ctx.fillText('スコア: ' + score, W/2, H/2 - 12);
+  ctx.fillStyle = '#FFD740'; ctx.font = '20px Arial';
+  ctx.fillText('ハイスコア: ' + highScore, W/2, H/2 + 26);
+  if (score > 0 && score >= highScore) {
+    ctx.fillStyle = '#69F0AE'; ctx.font = 'bold 22px Arial';
+    ctx.fillText('★ NEW RECORD! ★', W/2, H/2 + 62);
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.font = '18px Arial';
+  ctx.fillText('スペース / タップ でリトライ', W/2, H/2 + 102);
+}
+
+// ─── Main draw ────────────────────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  drawBG();
+  drawClouds();
+  drawTerrain();
+  drawObstacles();
+  drawItems();
+  // Bike is drawn on all states (dimmed on game over)
+  const bikeAlpha = state === 'gameover' ? 0.4 : (invincActive ? (blinkOn ? 1 : 0.15) : 1);
+  drawBike(bikeAlpha);
+  drawUI();
+  if (state === 'start')    drawStart();
+  if (state === 'gameover') drawGameOver();
+}
+
+// ─── Main loop (try/catch prevents loop from dying on any error) ──────────────
+function loop() {
+  try { update(); draw(); } catch (e) { console.error('game error:', e); }
+  requestAnimationFrame(loop);
+}
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+for (let i = 0; i < 6; i++) addCloud(Math.random() * W);
+// Initial flat terrain for start screen
+terrain = [{ x: 0, w: W * 3, groundY: GROUND_Y, isHole: false }];
+nextX = W * 3;
+loop();
+</script>
+</body>
+</html>
