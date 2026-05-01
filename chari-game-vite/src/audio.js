@@ -6,9 +6,17 @@ let bgmWasPlaying = false; // for page-visibility restore
 export function initAudio() {
   if (audioCtx) return;
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  bgm = new Audio('/bgm/Crank_and_Chain.mp3');
-  bgm.loop   = true;
-  bgm.volume = 0.45;
+
+  // BASE_URL includes the Vite base path (e.g. /Chari-so-game/ on GitHub Pages)
+  bgm = new Audio(import.meta.env.BASE_URL + 'bgm/Crank_and_Chain.mp3');
+  bgm.loop    = true;
+  bgm.volume  = 0.45;
+  bgm.preload = 'auto';
+
+  // iOS Safari requires play() to be called within the user gesture to unlock
+  // the audio element. We play then immediately pause so it's ready for playBGM().
+  const unlock = bgm.play();
+  if (unlock) unlock.then(() => { bgm.pause(); bgm.currentTime = 0; }).catch(() => {});
 }
 
 // ─── BGM ─────────────────────────────────────────────────────────────────────
